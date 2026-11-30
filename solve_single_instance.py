@@ -403,6 +403,27 @@ def random_destroy(routes: tuple[Route, ...], count: int, rng: Random) -> tuple[
     return partial, removed
 
 
+def geo_destroy(instance: Instance, routes: tuple[Route, ...], count: int,
+                rng: Random) -> tuple[tuple[Route, ...], list[int]]:
+    """移除一个随机种子客户，以及离它最近的 count-1 个客户。
+
+    对应论文 §4.1.2 的 Geo Removal（Shaw removal 的地理版本）。与随机移除相比，
+    它能把一个地理簇整块打碎重排，对聚集型算例更有效。
+    """
+    assigned = [visit.customer for route in routes for visit in route]
+    if count >= len(assigned):
+        removed = list(assigned)
+    else:
+        seed = rng.choice(assigned)
+        ranked = sorted((index for index in assigned if index != seed),
+                        key=lambda index: instance.distances[seed][index])
+        removed = [seed] + ranked[:count - 1]
+    removed_set = set(removed)
+    partial = tuple(tuple(visit for visit in route if visit.customer not in removed_set) for route in routes)
+    return partial, removed
+
+
+
 def random_repair(instance: Instance, partial: tuple[Route, ...], pending: list[int],
                   rng: Random, *, shuffle_customers: bool = True,
                   standard_mu: float | None = None) -> Solution | None:
@@ -505,29 +526,70 @@ def removal_counts(customer_count: int, percentages: tuple[int, int]) -> tuple[i
     return max(1, customer_count * lower // 100), max(1, customer_count * upper // 100)
 
 
+# 移除算子的自适应权重（Ropke & Pisinger 2006）：
+# 三个得分档分别是"刷新历史最优 / 优于当前解 / 被接受但更差"。
+DESTROY_SCORES = (33.0, 9.0, 13.0)
+WEIGHT_DECAY = 0.9          # 每段更新时的历史权重衰减系数
+WEIGHT_SEGMENT = 100        # 每 100 轮更新一次权重
+WEIGHT_FLOOR = 0.05         # 权重下限，避免算子被永久淘汰
+
+
 def run_alns(instance: Instance, initial: Solution, rng: Random,
              *, iterations: int, t_percent: float, removal_percent: tuple[int, int],
              standard_mu: float | None = None,
              on_best_cost: Callable[[float], None] | None = None) -> Solution:
-    """返回历史最优可行解。若提供回调，每轮结束时记录一次历史最低成本。"""
+    """带自适应算子权重的 ALNS，返回历史最优可行解。
+
+    移除算子有两个：随机移除与地理移除。每轮按自适应权重做轮盘赌选择，
+    每 WEIGHT_SEGMENT 轮按本轮得分更新权重。接受判据仍为论文算法 1 的阈值接受：
+    相对于历史最优解，且阈值随轮数线性降到 0。
+    """
     if iterations < 0 or not isfinite(t_percent) or t_percent < 0:
         raise ValueError("迭代次数和初始阈值必须是非负数")
     lower, upper = removal_counts(len(instance.customers), removal_percent)
+    weights = [1.0, 1.0]              # [随机移除, 地理移除]
+    segment_score = [0.0, 0.0]
+    segment_used = [0, 0]
     current = best = initial
     for step in range(iterations):
         # 按算法 1，首轮使用完整的 T_initial，每轮结束后递减。
         # step 从 0 开始，修复失败也消耗一轮，因此下一轮的阈值仍会降低。
         threshold = t_percent / 100 * (1 - step / iterations)
+        # 按自适应权重轮盘赌选择移除算子。
+        chosen = 0 if rng.random() * (weights[0] + weights[1]) < weights[0] else 1
         # λ1、λ2 控制每轮抽多少客户。T 与移除数量是两类不同的参数。
-        partial, removed = random_destroy(current.routes, rng.randint(lower, upper), rng)
+        count = rng.randint(lower, upper)
+        if chosen == 0:
+            partial, removed = random_destroy(current.routes, count, rng)
+        else:
+            partial, removed = geo_destroy(instance, current.routes, count, rng)
         candidate = random_repair(instance, partial, removed, rng, standard_mu=standard_mu)
+        accepted = improved_current = improved_best = False
         if candidate is not None:
             gap = candidate.objective - best.objective
             # 相对于历史最优解做严格小于判断。乘法写法可避免最优目标为零时除零。
             if gap < best.objective * threshold:
+                accepted = True
+                improved_current = candidate.objective < current.objective - 1e-9
                 current = candidate
                 if gap < 0:
+                    improved_best = True
                     best = candidate
+        if improved_best:
+            segment_score[chosen] += DESTROY_SCORES[0]
+        elif improved_current:
+            segment_score[chosen] += DESTROY_SCORES[1]
+        elif accepted:
+            segment_score[chosen] += DESTROY_SCORES[2]
+        segment_used[chosen] += 1
+        if (step + 1) % WEIGHT_SEGMENT == 0:
+            for position in range(len(weights)):
+                if segment_used[position]:
+                    average = segment_score[position] / segment_used[position]
+                    weights[position] = max(WEIGHT_FLOOR,
+                                            weights[position] * WEIGHT_DECAY + average * (1 - WEIGHT_DECAY))
+                    segment_score[position] = 0.0
+                    segment_used[position] = 0
         if on_best_cost is not None:
             on_best_cost(best.objective)
     return best
