@@ -121,7 +121,22 @@ class Instance:
 
     @property
     def vehicles(self) -> int:
-        """参考构造得到的每条非空路线对应一辆车。"""
+        """车辆上限取算例文件给定的最大车辆数。
+
+        论文 §5.1：文件里的车辆数是该算例允许的**最大车辆数**，由作者在生成算例时
+        用贪心顺序插入算法的路线条数决定，是算例的固有属性。求解阶段必须直接读取，
+        不能再用本次的工时参数重算——参考车队是按标准工时 µ_s 构造的，而算例是按
+        原文件 µ 生成的，两者口径不同，重算会得到偏大的车队规模。
+        """
+        return self.file_vehicles
+
+    @property
+    def reference_vehicles(self) -> int:
+        """按本次工时参数构造的参考车队路线条数。
+
+        仅用于对照与兜底：它按标准工时构造，可能与文件给定的车辆上限不一致
+        （例如 RC101 文件为 17 辆，按 µ_s=5 需要 18 辆）。当它超过上限时不能使用。
+        """
         return len(self.fleet_routes)
 
 
@@ -389,10 +404,12 @@ def greedy_fleet_routes(instance: Instance, *, standard_mu: float | None = None)
 
 
 def describe_fleet(instance: Instance) -> str:
-    """显示文件中的车辆数和本次实验实际使用的上限。"""
-    fast_orders = sum(visit.mode is Mode.FAST for route in instance.fleet_routes for visit in route)
-    return (f"数据 μ={instance.file_mu}，原文件 {instance.file_vehicles} 辆，"
-            f"计算车辆上限 {instance.vehicles} 辆（参考路线快速生产 {fast_orders} 单）")
+    """显示车辆上限（文件给定）、参考车队条数以及两者是否一致。"""
+    cap = instance.vehicles
+    reference = instance.reference_vehicles
+    note = "" if reference <= cap else f"，超出上限 {reference - cap} 辆（口径不同，不采用）"
+    return (f"数据 μ={instance.file_mu}，车辆上限 {cap} 辆（文件给定），"
+            f"按标准工时构造的参考车队 {reference} 辆{note}")
 
 
 def random_destroy(routes: tuple[Route, ...], count: int, rng: Random) -> tuple[tuple[Route, ...], list[int]]:
@@ -507,14 +524,19 @@ def prepare_initial(instance: Instance, rng: Random,
         if solution is not None:
             return solution, "可行"
 
-    # 车队构造已经给出了可行排程，可以直接作为随机初始化失败时的起点。
-    objective = 0.0
-    for route in instance.fleet_routes:
-        score = evaluate_route(instance, route)
-        if score is None:
-            raise RuntimeError("参考车队路线不满足约束")
-        objective += score.objective
-    return Solution(instance.fleet_routes, objective), "可行，沿用参考车队路线"
+    # 最后用参考车队兜底：它按标准工时构造，路线条数可能超过文件给定的车辆上限，
+    # 超过时不可使用（否则等于偷偷放宽了算例的车辆上限）。
+    if instance.reference_vehicles and instance.reference_vehicles <= instance.vehicles:
+        routes = instance.fleet_routes + ((),) * (instance.vehicles - instance.reference_vehicles)
+        objective = 0.0
+        for route in routes:
+            score = evaluate_route(instance, route)
+            if score is None:
+                raise RuntimeError("参考车队路线不满足约束")
+            objective += score.objective
+        return Solution(routes, objective), "可行，沿用参考车队路线"
+    return None, (f"在车辆上限 {instance.vehicles} 辆下未找到可行初始解"
+                  f"（参考车队按标准工时构造需要 {instance.reference_vehicles} 辆）")
 
 
 def removal_counts(customer_count: int, percentages: tuple[int, int]) -> tuple[int, int]:
@@ -536,13 +558,14 @@ WEIGHT_FLOOR = 0.05         # 权重下限，避免算子被永久淘汰
 
 def run_alns(instance: Instance, initial: Solution, rng: Random,
              *, iterations: int, t_percent: float, removal_percent: tuple[int, int],
-             standard_mu: float | None = None,
+             standard_mu: float | None = None, use_adaptive: bool = True,
              on_best_cost: Callable[[float], None] | None = None) -> Solution:
     """带自适应算子权重的 ALNS，返回历史最优可行解。
 
-    移除算子有两个：随机移除与地理移除。每轮按自适应权重做轮盘赌选择，
-    每 WEIGHT_SEGMENT 轮按本轮得分更新权重。接受判据仍为论文算法 1 的阈值接受：
-    相对于历史最优解，且阈值随轮数线性降到 0。
+    移除算子有两个：随机移除与地理移除。``use_adaptive=True`` 时每轮按自适应权重做
+    轮盘赌选择，每 WEIGHT_SEGMENT 轮按本轮得分更新权重；``use_adaptive=False`` 时始终
+    只用随机移除，且不消耗额外的随机数，因此可用来复现"单算子"版本做对照。
+    接受判据始终为论文算法 1 的阈值接受：相对于历史最优解，阈值随轮数线性降到 0。
     """
     if iterations < 0 or not isfinite(t_percent) or t_percent < 0:
         raise ValueError("迭代次数和初始阈值必须是非负数")
@@ -555,8 +578,12 @@ def run_alns(instance: Instance, initial: Solution, rng: Random,
         # 按算法 1，首轮使用完整的 T_initial，每轮结束后递减。
         # step 从 0 开始，修复失败也消耗一轮，因此下一轮的阈值仍会降低。
         threshold = t_percent / 100 * (1 - step / iterations)
-        # 按自适应权重轮盘赌选择移除算子。
-        chosen = 0 if rng.random() * (weights[0] + weights[1]) < weights[0] else 1
+        # 按自适应权重轮盘赌选择移除算子。关闭自适应时不抽这一笔随机数，
+        # 保证随机流与"只有随机移除"的版本完全一致。
+        if use_adaptive:
+            chosen = 0 if rng.random() * (weights[0] + weights[1]) < weights[0] else 1
+        else:
+            chosen = 0
         # λ1、λ2 控制每轮抽多少客户。T 与移除数量是两类不同的参数。
         count = rng.randint(lower, upper)
         if chosen == 0:
@@ -575,21 +602,23 @@ def run_alns(instance: Instance, initial: Solution, rng: Random,
                 if gap < 0:
                     improved_best = True
                     best = candidate
-        if improved_best:
-            segment_score[chosen] += DESTROY_SCORES[0]
-        elif improved_current:
-            segment_score[chosen] += DESTROY_SCORES[1]
-        elif accepted:
-            segment_score[chosen] += DESTROY_SCORES[2]
-        segment_used[chosen] += 1
-        if (step + 1) % WEIGHT_SEGMENT == 0:
-            for position in range(len(weights)):
-                if segment_used[position]:
-                    average = segment_score[position] / segment_used[position]
-                    weights[position] = max(WEIGHT_FLOOR,
-                                            weights[position] * WEIGHT_DECAY + average * (1 - WEIGHT_DECAY))
-                    segment_score[position] = 0.0
-                    segment_used[position] = 0
+        if use_adaptive:
+            if improved_best:
+                segment_score[chosen] += DESTROY_SCORES[0]
+            elif improved_current:
+                segment_score[chosen] += DESTROY_SCORES[1]
+            elif accepted:
+                segment_score[chosen] += DESTROY_SCORES[2]
+            segment_used[chosen] += 1
+            if (step + 1) % WEIGHT_SEGMENT == 0:
+                for position in range(len(weights)):
+                    if segment_used[position]:
+                        average = segment_score[position] / segment_used[position]
+                        weights[position] = max(WEIGHT_FLOOR,
+                                                weights[position] * WEIGHT_DECAY
+                                                + average * (1 - WEIGHT_DECAY))
+                        segment_score[position] = 0.0
+                        segment_used[position] = 0
         if on_best_cost is not None:
             on_best_cost(best.objective)
     return best
@@ -633,6 +662,8 @@ def main() -> int:
                         help="每轮随机移除比例的两个端点")
     parser.add_argument("--iterations", type=int, default=10000, help="迭代轮数")
     parser.add_argument("--seed", type=int, default=11, help="随机种子")
+    parser.add_argument("--operator-set", choices=("adaptive", "random"), default="adaptive",
+                        help="移除算子集合：adaptive=随机+地理并启用自适应权重；random=仅随机移除")
     parser.add_argument("--details", action="store_true", help="显示逐车、逐单排程")
     args = parser.parse_args()
     if args.iterations < 0 or not isfinite(args.t) or args.t < 0:
@@ -655,7 +686,8 @@ def main() -> int:
         print(f"  {status}")
         return 1
     best = run_alns(instance, initial, rng, iterations=args.iterations,
-                    t_percent=args.t, removal_percent=percentages)
+                    t_percent=args.t, removal_percent=percentages,
+                    use_adaptive=args.operator_set == "adaptive")
     print_solution(instance, best, args.details)
     print(f"  耗时 {perf_counter() - started:.3f} 秒")
     return 0
