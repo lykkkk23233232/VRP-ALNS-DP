@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 实验输出
+results/
+*.png
+*.pdf
+*.json
+
+# 数据（按需自行放置）
+datasets/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
